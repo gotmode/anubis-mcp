@@ -1015,8 +1015,9 @@ defmodule Anubis.Client do
     with :ok <- State.validate_capability(state, method),
          {request_id, updated_state} =
            State.add_request_from_operation(state, operation, from),
-         {:ok, request_data} <- encode_request(state, method, params_with_token, request_id),
-         :ok <- send_to_transport(state.transport, request_data, timeout: operation.timeout) do
+         {:ok, request_data} <- encode_request(state, method, params_with_token, request_id) do
+      send_in_background(state.transport, request_data, request_id, operation.timeout)
+
       Telemetry.execute(
         Telemetry.event_client_request(),
         %{system_time: System.system_time()},
@@ -1167,6 +1168,17 @@ defmodule Anubis.Client do
   @impl true
   def handle_cast(:close, state) do
     {:stop, :normal, state}
+  end
+
+  def handle_cast({:send_failed, request_id, error}, state) do
+    case State.remove_request(state, request_id) do
+      {nil, state} ->
+        {:noreply, state}
+
+      {request, state} ->
+        GenServer.reply(request.from, {:error, error})
+        {:noreply, state}
+    end
   end
 
   def handle_cast(:session_expired, state) do
@@ -1628,10 +1640,27 @@ defmodule Anubis.Client do
     send_notification(state, "notifications/cancelled", params)
   end
 
+  # A request is sent from a task of its own, so the client keeps answering
+  # other callers, and their responses, while the transport waits on the
+  # server. Its response arrives as any other, matched by its id; a failed
+  # send answers its caller alone.
+  defp send_in_background(transport, data, request_id, timeout) do
+    client = self()
+
+    Task.start(fn ->
+      case send_to_transport(transport, data, timeout: timeout) do
+        :ok -> :ok
+        {:error, error} -> GenServer.cast(client, {:send_failed, request_id, error})
+      end
+    end)
+  end
+
   defp send_to_transport(transport, data, opts) do
     with {:error, reason} <- transport.layer.send_message(transport.name, data, opts) do
       {:error, Error.transport(:send_failure, %{original_reason: reason})}
     end
+  catch
+    :exit, reason -> {:error, Error.transport(:send_failure, %{original_reason: {:exit, reason}})}
   end
 
   defp send_notification(state, method, params \\ %{}) do

@@ -449,6 +449,108 @@ defmodule Anubis.Transport.StreamableHTTPTest do
     end
   end
 
+  @slow 300
+
+  describe "concurrent requests" do
+    setup %{bypass: bypass} do
+      {:ok, stub_client} = StubClient.start_link()
+
+      Bypass.stub(bypass, "POST", "/mcp", fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        {:ok, %{"id" => id, "method" => method}} = JSON.decode(body)
+        answer(conn, id, method)
+      end)
+
+      {:ok, transport} =
+        StreamableHTTP.start_link(
+          client: stub_client,
+          base_url: "http://localhost:#{bypass.port}",
+          mcp_path: "/mcp",
+          transport_opts: @test_http_opts
+        )
+
+      {:ok, transport: transport}
+    end
+
+    test "after initialize, a slow request holds up no other", %{transport: transport} do
+      assert :ok = StreamableHTTP.send_message(transport, request("initialize", "init"), timeout: 5000)
+
+      {elapsed, replies} =
+        :timer.tc(fn ->
+          ["slow-1", "slow-2", "slow-3"]
+          |> Enum.map(fn id -> Task.async(fn -> send_request(transport, id) end) end)
+          |> Task.await_many(5000)
+        end)
+
+      assert replies == [:ok, :ok, :ok]
+      assert div(elapsed, 1000) < 2 * @slow
+      assert :sys.get_state(transport).posts == %{}
+
+      shutdown_transport(transport)
+      StubClient.clear_messages()
+    end
+
+    test "before initialize, requests go one at a time", %{transport: transport} do
+      {elapsed, _replies} =
+        :timer.tc(fn ->
+          ["slow-1", "slow-2"]
+          |> Enum.map(fn id -> Task.async(fn -> send_request(transport, id) end) end)
+          |> Task.await_many(5000)
+        end)
+
+      assert div(elapsed, 1000) >= 2 * @slow
+
+      shutdown_transport(transport)
+      StubClient.clear_messages()
+    end
+
+    test "a failed request answers its own caller alone", %{transport: transport} do
+      assert :ok = StreamableHTTP.send_message(transport, request("initialize", "init"), timeout: 5000)
+
+      slow = Task.async(fn -> send_request(transport, "slow-1") end)
+      assert {:error, {:http_error, 500, _body}} = send_request(transport, "fail")
+      assert :ok = Task.await(slow)
+
+      shutdown_transport(transport)
+      StubClient.clear_messages()
+    end
+  end
+
+  defp request("initialize", id) do
+    params = %{
+      "protocolVersion" => "2025-06-18",
+      "clientInfo" => %{"name" => "t", "version" => "1"},
+      "capabilities" => %{}
+    }
+
+    {:ok, message} = Message.encode_request(%{"method" => "initialize", "params" => params}, id)
+    message
+  end
+
+  defp request(method, id) do
+    {:ok, message} = Message.encode_request(%{"method" => method, "params" => %{}}, id)
+    message
+  end
+
+  defp send_request(transport, id), do: StreamableHTTP.send_message(transport, request("ping", id), timeout: 5000)
+
+  defp answer(conn, id, "initialize") do
+    json(conn, id, %{"protocolVersion" => "2025-06-18", "serverInfo" => %{"name" => "t", "version" => "1"}})
+  end
+
+  defp answer(conn, "fail", _method), do: Plug.Conn.resp(conn, 500, "Internal Server Error")
+
+  defp answer(conn, "slow-" <> _n = id, _method) do
+    Process.sleep(@slow)
+    json(conn, id, %{})
+  end
+
+  defp json(conn, id, result) do
+    conn
+    |> Plug.Conn.put_resp_header("content-type", "application/json")
+    |> Plug.Conn.resp(200, JSON.encode!(%{"jsonrpc" => "2.0", "id" => id, "result" => result}))
+  end
+
   describe "headers and options" do
     test "passes custom headers to requests", %{bypass: bypass} do
       server_url = "http://localhost:#{bypass.port}"

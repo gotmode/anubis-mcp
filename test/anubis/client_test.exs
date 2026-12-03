@@ -569,6 +569,40 @@ defmodule Anubis.ClientTest do
       assert error.data.original_reason == :connection_closed
     end
 
+    test "a slow send holds up no other request", %{client: client} do
+      test_pid = self()
+
+      FakeTransport.expect_send(FakeTransport, fn _message ->
+        send(test_pid, {:blocked, self()})
+
+        receive do
+          :release -> :ok
+        end
+      end)
+
+      slow = Task.async(fn -> Anubis.Client.ping(client) end)
+      assert_receive {:blocked, sender}
+
+      quick = Task.async(fn -> Anubis.Client.ping(client) end)
+      quick_id = get_request_id(client, "ping")
+      send_response(client, ping_response(quick_id))
+      assert :pong = Task.await(quick)
+
+      send(sender, :release)
+      [slow_id] = client |> :sys.get_state() |> Map.fetch!(:pending_requests) |> Map.keys()
+      send_response(client, ping_response(slow_id))
+      assert :pong = Task.await(slow)
+    end
+
+    test "a send that exits answers its caller, and the client lives on", %{client: client} do
+      FakeTransport.expect_send(FakeTransport, fn _message -> exit(:timeout) end)
+
+      assert {:error, %Error{reason: :send_failure, data: %{original_reason: {:exit, :timeout}}}} =
+               Anubis.Client.ping(client)
+
+      assert Process.alive?(client)
+    end
+
     test "session_expired cast does not crash the client", %{client: client} do
       GenServer.cast(client, :session_expired)
       _ = :sys.get_state(client)

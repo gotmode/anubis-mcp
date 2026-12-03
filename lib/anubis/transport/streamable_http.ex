@@ -202,7 +202,8 @@ defmodule Anubis.Transport.StreamableHTTP do
       finch_name: opts.finch_name,
       sse_task: nil,
       last_event_id: nil,
-      active_request: nil
+      tasks: start_task_supervisor(),
+      posts: %{}
     }
 
     emit_telemetry(:init, state)
@@ -227,23 +228,12 @@ defmodule Anubis.Transport.StreamableHTTP do
       timeout: timeout
     })
 
-    new_state = %{state | active_request: from}
-
-    case send_http_request(new_state, message, timeout) do
-      {:ok, response} ->
-        Logging.transport_event("got_http_response", %{status: response.status})
-        handle_response(response, new_state)
-
-      {:error, {:http_error, 404, _body}} when not is_nil(state.session_id) ->
-        Logging.transport_event("session_expired", %{session_id: state.session_id})
-        GenServer.cast(state.client, :session_expired)
-        {:reply, {:error, :session_expired}, %{state | session_id: nil}}
-
-      {:error, reason} ->
-        Logging.transport_event("http_request_error", %{reason: inspect(reason)}, level: :error)
-
-        log_error(reason)
-        {:reply, {:error, reason}, state}
+    if concurrent?(message, state) do
+      task = Task.Supervisor.async_nolink(state.tasks, fn -> send_http_request(state, message, timeout) end)
+      {:noreply, put_in(state.posts[task.ref], from)}
+    else
+      {reply, new_state} = state |> send_http_request(message, timeout) |> answer(state)
+      {:reply, reply, new_state}
     end
   end
 
@@ -256,19 +246,23 @@ defmodule Anubis.Transport.StreamableHTTP do
   end
 
   @impl GenServer
+  def handle_info({ref, result}, state) when is_map_key(state.posts, ref) do
+    Process.demonitor(ref, [:flush])
+    {from, posts} = Map.pop(state.posts, ref)
+    {reply, new_state} = answer(result, %{state | posts: posts})
+    GenServer.reply(from, reply)
+    {:noreply, new_state}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state) when is_map_key(state.posts, ref) do
+    {from, posts} = Map.pop(state.posts, ref)
+    Logging.transport_event("http_request_crashed", %{reason: inspect(reason)}, level: :error)
+    GenServer.reply(from, {:error, {:request_crashed, reason}})
+    {:noreply, %{state | posts: posts}}
+  end
+
   def handle_info({:sse_event, event}, state) do
     {:noreply, handle_sse_event(event, state)}
-  end
-
-  @impl GenServer
-  def handle_info({:sse_response_event, event}, state) do
-    {:noreply, handle_sse_event(event, state)}
-  end
-
-  @impl GenServer
-  def handle_info(:sse_response_complete, state) do
-    if state.active_request, do: GenServer.reply(state.active_request, :ok)
-    {:noreply, %{state | active_request: nil}}
   end
 
   @impl GenServer
@@ -350,6 +344,36 @@ defmodule Anubis.Transport.StreamableHTTP do
     end
   end
 
+  # Until the server has answered initialize, sends go out one at a time, in
+  # order, so the session id and protocol version it hands back are on every
+  # request after it. From then on each request is posted from its own task,
+  # so one slow request never holds up the others.
+  defp concurrent?(_message, %{protocol_version: nil}), do: false
+
+  defp concurrent?(message, _state) do
+    case JSON.decode(message) do
+      {:ok, %{"id" => _id, "method" => _method}} -> true
+      _other -> false
+    end
+  end
+
+  defp answer({:ok, response}, state) do
+    Logging.transport_event("got_http_response", %{status: response.status})
+    handle_response(response, state)
+  end
+
+  defp answer({:error, {:http_error, 404, _body}}, %{session_id: session_id} = state) when not is_nil(session_id) do
+    Logging.transport_event("session_expired", %{session_id: session_id})
+    GenServer.cast(state.client, :session_expired)
+    {{:error, :session_expired}, %{state | session_id: nil}}
+  end
+
+  defp answer({:error, reason}, state) do
+    Logging.transport_event("http_request_error", %{reason: inspect(reason)}, level: :error)
+    log_error(reason)
+    {{:error, reason}, state}
+  end
+
   defp handle_response(%{headers: headers, body: body, status: status}, state) do
     new_state =
       state
@@ -365,18 +389,16 @@ defmodule Anubis.Transport.StreamableHTTP do
 
     case {status, get_content_type(headers)} do
       {202, _} ->
-        {:reply, :ok, %{new_state | active_request: nil}}
+        {:ok, new_state}
 
       {_, "application/json"} ->
-        new_state = forward_to_client(body, new_state)
-        {:reply, :ok, %{new_state | active_request: nil}}
+        {:ok, forward_to_client(body, new_state)}
 
       {_, "text/event-stream"} ->
-        stream_sse_response(body, new_state)
-        {:noreply, new_state}
+        forward_sse_response(body, new_state)
 
       {_, content_type} ->
-        {:reply, {:error, {:unsupported_content_type, content_type}}, %{new_state | active_request: nil}}
+        {{:error, {:unsupported_content_type, content_type}}, new_state}
     end
   end
 
@@ -402,25 +424,14 @@ defmodule Anubis.Transport.StreamableHTTP do
 
   defp maybe_store_protocol_version(state, _message), do: state
 
-  defp stream_sse_response(body, state) do
-    parent = self()
-
-    Task.start(fn ->
-      body
-      |> SSE.Parser.run()
-      |> Enum.each(fn event ->
-        send(parent, {:sse_response_event, event})
-      end)
-
-      send(parent, :sse_response_complete)
-    end)
+  # The body was read whole, so its events are forwarded here, in order,
+  # before the send is answered.
+  defp forward_sse_response(body, state) do
+    {:ok, body |> SSE.Parser.run() |> Enum.reduce(state, &handle_sse_event/2)}
   rescue
     e ->
       Logging.transport_event("sse_parse_error", %{error: e}, level: :warning)
-
-      if state.active_request do
-        GenServer.reply(state.active_request, {:error, :sse_parse_error})
-      end
+      {{:error, :sse_parse_error}, state}
   end
 
   defp handle_sse_event({:error, :halted}, state) do
@@ -522,6 +533,11 @@ defmodule Anubis.Transport.StreamableHTTP do
   end
 
   defp maybe_start_sse_on_session_acquired(new_state, _old_state), do: new_state
+
+  defp start_task_supervisor do
+    {:ok, tasks} = Task.Supervisor.start_link()
+    tasks
+  end
 
   defp start_sse_task(state) do
     parent = self()
