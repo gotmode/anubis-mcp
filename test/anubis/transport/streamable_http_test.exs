@@ -528,6 +528,43 @@ defmodule Anubis.Transport.StreamableHTTPTest do
       StubClient.clear_messages()
     end
 
+    test "adds the :headers of one send to that request only", %{bypass: bypass} do
+      server_url = "http://localhost:#{bypass.port}"
+      {:ok, stub_client} = StubClient.start_link()
+      test_pid = self()
+
+      Bypass.expect(bypass, "POST", "/mcp", fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        {:ok, %{"id" => id}} = JSON.decode(body)
+        region = Plug.Conn.get_req_header(conn, "mcp-param-region")
+        send(test_pid, {:region, id, region})
+
+        conn = Plug.Conn.put_resp_header(conn, "content-type", "application/json")
+        Plug.Conn.resp(conn, 200, ~s|{"jsonrpc":"2.0","id":"#{id}","result":{}}|)
+      end)
+
+      {:ok, transport} =
+        StreamableHTTP.start_link(
+          client: stub_client,
+          base_url: server_url,
+          mcp_path: "/mcp",
+          transport_opts: @test_http_opts
+        )
+
+      {:ok, first} = Message.encode_request(%{"method" => "ping", "params" => %{}}, "1")
+      {:ok, second} = Message.encode_request(%{"method" => "ping", "params" => %{}}, "2")
+      headers = %{"mcp-param-region" => "us-west1"}
+
+      assert :ok = StreamableHTTP.send_message(transport, first, timeout: 5000, headers: headers)
+      assert :ok = StreamableHTTP.send_message(transport, second, timeout: 5000)
+
+      assert_receive {:region, "1", ["us-west1"]}
+      assert_receive {:region, "2", []}
+
+      shutdown_transport(transport)
+      StubClient.clear_messages()
+    end
+
     test "forwards custom :headers to the SSE GET request", %{bypass: bypass} do
       server_url = "http://localhost:#{bypass.port}"
       {:ok, stub_client} = StubClient.start_link()

@@ -147,6 +147,8 @@ The parameter's schema then carries `"x-mcp-header": "Region"`. The name must be
 
 Headers mirror the values in the request body **before** server-side defaults or input transformations. An absent or null argument has no header; a default applied later does not require the client to invent one. Mirrored integers must be within `-(2^53 - 1)..(2^53 - 1)`, as required by the [MCP header specification](https://modelcontextprotocol.io/specification/draft/basic/transports/streamable-http#custom-headers-from-tool-parameters).
 
+`Anubis.Client` sends these headers itself. It keeps each tool's `inputSchema` from `tools/list`, and on `tools/call` it mirrors every argument that the schema marks with `x-mcp-header`. A client that calls a tool it hasn't listed sends no `Mcp-Param` headers, so a server that requires them refuses the call with `-32020`. List the tools first, every page of them, before you call one.
+
 For a parameter that selects a tenant, region or other security-sensitive destination, declare it `required: true` as above and keep its routing meaning unchanged during validation. Enforce access to the selected destination in the application. Header/body agreement checks consistency at the transport boundary; it does not authorize a destination or compare the header with values later derived by application code.
 
 #### Progress and cancellation

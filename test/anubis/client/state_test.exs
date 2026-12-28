@@ -337,4 +337,48 @@ defmodule Anubis.Client.StateTest do
       timeout: 30_000
     }
   end
+
+  describe "build_param_headers/2" do
+    setup do
+      state =
+        %{
+          client_info: %{"name" => "TestClient", "version" => "1.0.0"},
+          capabilities: %{},
+          protocol_version: "2026-07-28",
+          transport: %{layer: :fake_transport, name: :fake_name},
+          timeout: 30_000
+        }
+        |> State.new()
+        |> State.put_tool_input_schemas([tool("route", "Region")])
+        |> State.put_tool_input_schemas([tool("search", "Index")])
+
+      {:ok, state: state}
+    end
+
+    test "mirrors the marked arguments of a tool from any listed page", %{state: state} do
+      route = call("route", %{"region" => "us-west1"})
+      search = call("search", %{"region" => "products"})
+
+      assert State.build_param_headers(state, route) == %{"mcp-param-region" => "us-west1"}
+      assert State.build_param_headers(state, search) == %{"mcp-param-index" => "products"}
+    end
+
+    test "sends no headers for an unlisted tool or another method", %{state: state} do
+      unlisted = call("unlisted", %{"region" => "us-west1"})
+      list = Operation.new(%{method: "tools/list", params: %{}, timeout: 1000})
+
+      assert State.build_param_headers(state, unlisted) == %{}
+      assert State.build_param_headers(state, list) == %{}
+    end
+  end
+
+  defp tool(name, header) do
+    property = %{"type" => "string", "x-mcp-header" => header}
+    %{"name" => name, "inputSchema" => %{"type" => "object", "properties" => %{"region" => property}}}
+  end
+
+  defp call(name, arguments) do
+    params = %{"name" => name, "arguments" => arguments}
+    Operation.new(%{method: "tools/call", params: params, timeout: 1000})
+  end
 end

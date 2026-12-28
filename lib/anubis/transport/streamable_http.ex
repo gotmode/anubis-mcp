@@ -178,10 +178,21 @@ defmodule Anubis.Transport.StreamableHTTP do
     GenServer.start_link(__MODULE__, Map.new(opts), name: opts[:name])
   end
 
+  @doc """
+  Posts a message to the server.
+
+  ## Options
+
+    * `:timeout` - How long to wait for the server, in milliseconds (default 5000).
+    * `:headers` - Extra headers for this request only, such as the `Mcp-Param-*`
+      headers of a `tools/call`. They are added after the headers the transport
+      sets itself.
+  """
   @impl Transport
   def send_message(pid \\ __MODULE__, message, opts) when is_binary(message) do
     timeout = Keyword.get(opts, :timeout, 5000)
-    GenServer.call(pid, {:send, message, timeout}, timeout)
+    headers = Keyword.get(opts, :headers, %{})
+    GenServer.call(pid, {:send, message, timeout, headers}, timeout)
   end
 
   @impl Transport
@@ -226,7 +237,7 @@ defmodule Anubis.Transport.StreamableHTTP do
   end
 
   @impl GenServer
-  def handle_call({:send, message, timeout}, from, state) do
+  def handle_call({:send, message, timeout, headers}, from, state) do
     emit_telemetry(:send, state, %{message_size: byte_size(message)})
 
     Logging.transport_event("sending_http_request", %{
@@ -237,7 +248,7 @@ defmodule Anubis.Transport.StreamableHTTP do
 
     new_state = %{state | active_request: from}
 
-    case send_http_request(new_state, message, timeout) do
+    case send_http_request(new_state, message, timeout, headers) do
       {:ok, response} ->
         Logging.transport_event("got_http_response", %{status: response.status})
         handle_response(response, new_state)
@@ -313,7 +324,7 @@ defmodule Anubis.Transport.StreamableHTTP do
 
   # Private functions
 
-  defp send_http_request(state, message, timeout) do
+  defp send_http_request(state, message, timeout, request_headers) do
     # Per the MCP Streamable HTTP spec, every POST MUST advertise both
     # application/json and text/event-stream so the server may reply with either
     # a single JSON response or an SSE stream. This includes the initialize
@@ -328,6 +339,7 @@ defmodule Anubis.Transport.StreamableHTTP do
       |> put_session_header(state.session_id)
       |> put_protocol_version_header(state.protocol_version)
       |> Map.merge(stateless)
+      |> Map.merge(request_headers)
 
     # Set receive_timeout, ensuring it takes precedence over any default in http_options
     # Only pass valid Finch.request options (receive_timeout, pool_timeout, request_timeout)

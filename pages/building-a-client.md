@@ -112,6 +112,8 @@ end
 
 A tool-level error (`is_error: true`) means the server ran the tool and the tool failed; the payload usually explains why. A protocol error means the request itself did not complete: the server rejected it, the transport dropped, or the call timed out.
 
+Over Streamable HTTP, a server can ask for some arguments to be repeated in `Mcp-Param-*` headers. The client reads which ones from the tools it has listed, so call `list_tools/2` before `call_tool/4`. A call to a tool the client hasn't listed goes out without those headers, and such a server refuses it with `-32020`. See [Tool parameters in headers](transports.md#tool-parameters-in-headers).
+
 ## Reading resources and prompts
 
 ```elixir

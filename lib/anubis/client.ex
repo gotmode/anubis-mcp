@@ -1144,7 +1144,8 @@ defmodule Anubis.Client do
          {request_id, updated_state} =
            State.add_request_from_operation(state, operation, from),
          {:ok, request_data} <- encode_request(state, method, params, request_id),
-         :ok <- send_to_transport(state.transport, request_data, timeout: operation.timeout) do
+         headers = State.build_param_headers(state, operation),
+         :ok <- send_to_transport(state.transport, request_data, timeout: operation.timeout, headers: headers) do
       Telemetry.execute(
         Telemetry.event_client_request(),
         %{system_time: System.system_time()},
@@ -1957,20 +1958,24 @@ defmodule Anubis.Client do
 
     method = request.method
     from = request.from
-
-    if method == "tools/list" do
-      tools = response.result["tools"]
-      client = state.client_info["name"]
-      Cache.clear_tool_validators(client)
-      Cache.put_tool_validators(client, tools)
-    end
+    new_state = keep_listed_tools(method, response, state)
 
     if method == "ping",
       do: GenServer.reply(from, :pong),
       else: GenServer.reply(from, {:ok, response})
 
-    state
+    new_state
   end
+
+  defp keep_listed_tools("tools/list", response, state) do
+    tools = response.result["tools"]
+    client = state.client_info["name"]
+    Cache.clear_tool_validators(client)
+    Cache.put_tool_validators(client, tools)
+    State.put_tool_input_schemas(state, tools)
+  end
+
+  defp keep_listed_tools(_method, _response, state), do: state
 
   defp log_success_response(request, id, elapsed_ms) do
     Logging.client_event("success_response", %{id: id, method: request.method})

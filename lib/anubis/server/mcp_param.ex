@@ -148,6 +148,47 @@ defmodule Anubis.Server.McpParam do
     end)
   end
 
+  @doc """
+  Builds the `Mcp-Param-*` headers of a `tools/call` from its arguments, the
+  inverse of `validate/3`.
+
+  `input_schema` is the tool's JSON Schema, as `tools/list` returned it, and
+  `arguments` the call's arguments. Each argument that a property marks with
+  `x-mcp-header` becomes one header, named in lowercase. A string that isn't
+  a safe header value is sent with the `=?base64?…?=` sentinel. An absent or
+  null argument gets no header, and so does a tool without a schema.
+
+  ## Examples
+
+      iex> schema = %{"properties" => %{"region" => %{"type" => "string", "x-mcp-header" => "Region"}}}
+      iex> Anubis.Server.McpParam.headers(schema, %{"region" => "us-west1"})
+      %{"mcp-param-region" => "us-west1"}
+
+      iex> schema = %{"properties" => %{"limit" => %{"type" => "integer", "x-mcp-header" => "Limit"}}}
+      iex> Anubis.Server.McpParam.headers(schema, %{})
+      %{}
+
+      iex> Anubis.Server.McpParam.headers(nil, %{"region" => "us-west1"})
+      %{}
+  """
+  @spec headers(map() | nil, map() | nil) :: %{String.t() => String.t()}
+  def headers(input_schema, arguments) do
+    input_schema
+    |> annotations([])
+    |> Enum.flat_map(&encode_param_header(&1, arguments))
+    |> Map.new()
+  end
+
+  defp encode_param_header({path, name}, arguments) do
+    arguments
+    |> dig(path)
+    |> wire_value()
+    |> build_param_header(name)
+  end
+
+  defp build_param_header(nil, _name), do: []
+  defp build_param_header(value, name), do: [{"mcp-param-" <> String.downcase(name), encode_header_value(value)}]
+
   defp check(nil, nil, _name), do: :ok
   defp check(nil, _header, name), do: {:error, "Mcp-Param-#{name} has no argument in the body to match"}
   defp check(_value, nil, name), do: {:error, "Missing required header Mcp-Param-#{name}"}

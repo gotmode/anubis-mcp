@@ -6,6 +6,7 @@ defmodule Anubis.Client.State do
   alias Anubis.Client.Request
   alias Anubis.MCP.Error
   alias Anubis.MCP.ID
+  alias Anubis.Server.McpParam
   alias Anubis.Telemetry
 
   @type era :: :detecting | :connecting | :legacy | :stateless
@@ -33,6 +34,7 @@ defmodule Anubis.Client.State do
           elicitation_complete_callback: (String.t() -> any()) | nil,
           url_elicitation_ids: MapSet.t(String.t()),
           roots: %{String.t() => Client.root()},
+          tool_input_schemas: %{String.t() => map()},
           ready_waiters: [GenServer.from()],
           initialization_error: Error.t() | nil,
           transport_parse_state: map | nil
@@ -57,6 +59,7 @@ defmodule Anubis.Client.State do
     elicitation_complete_callback: nil,
     url_elicitation_ids: MapSet.new(),
     roots: %{},
+    tool_input_schemas: %{},
     ready_waiters: [],
     initialization_error: nil,
     transport_parse_state: nil
@@ -73,6 +76,38 @@ defmodule Anubis.Client.State do
       transport_parse_state: opts[:transport_parse_state]
     })
   end
+
+  @doc """
+  Keeps the `inputSchema` of each tool in a `tools/list` page, by tool name.
+
+  Pages merge, so a client that lists every page knows every tool. A tool
+  without an `inputSchema` is kept with an empty one.
+  """
+  @spec put_tool_input_schemas(t(), [map()]) :: t()
+  def put_tool_input_schemas(state, tools) do
+    schemas =
+      tools
+      |> Map.new(&{&1["name"], Map.get(&1, "inputSchema", %{})})
+      |> then(&Map.merge(state.tool_input_schemas, &1))
+
+    %{state | tool_input_schemas: schemas}
+  end
+
+  @doc """
+  Builds the `Mcp-Param-*` headers an operation sends with its request.
+
+  A `tools/call` mirrors the arguments that its tool's `inputSchema` marks
+  with `x-mcp-header`. Every other operation, and a call to a tool the client
+  hasn't listed, sends none.
+  """
+  @spec build_param_headers(t(), Operation.t()) :: %{String.t() => String.t()}
+  def build_param_headers(state, %Operation{method: "tools/call", params: params}) do
+    state.tool_input_schemas
+    |> Map.get(params["name"])
+    |> McpParam.headers(params["arguments"])
+  end
+
+  def build_param_headers(_state, _operation), do: %{}
 
   @spec add_request_from_operation(t(), Operation.t(), GenServer.from()) ::
           {String.t(), t()}

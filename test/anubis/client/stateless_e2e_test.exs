@@ -6,12 +6,13 @@ defmodule Anubis.Client.StatelessE2ETest do
   # validated for real by the stateless binding (pattern from the
   # authorization tests' Plug.Cowboy usage).
 
+  alias Anubis.Server.Component
   alias Anubis.Server.Transport.StreamableHTTP.Plug, as: StreamableHTTPPlug
 
   defmodule GreetTool do
     @moduledoc false
 
-    use Anubis.Server.Component, type: :tool
+    use Component, type: :tool
 
     alias Anubis.Server.Response
 
@@ -21,6 +22,21 @@ defmodule Anubis.Client.StatelessE2ETest do
 
     @impl true
     def execute(%{name: name}, frame), do: {:reply, Response.text(Response.tool(), "Hello #{name}!"), frame}
+  end
+
+  defmodule RegionTool do
+    @moduledoc false
+
+    use Component, type: :tool
+
+    alias Anubis.Server.Response
+
+    schema do
+      field :region, :string, required: true, mcp_header: "Region"
+    end
+
+    @impl true
+    def execute(%{region: region}, frame), do: {:reply, Response.text(Response.tool(), "Routed to #{region}"), frame}
   end
 
   defmodule DualEraServer do
@@ -33,6 +49,7 @@ defmodule Anubis.Client.StatelessE2ETest do
       protocol_versions: ["2026-07-28", "2025-11-25"]
 
     component(GreetTool, name: "greet")
+    component(RegionTool, name: "route")
   end
 
   defmodule LegacyOnlyServer do
@@ -96,5 +113,24 @@ defmodule Anubis.Client.StatelessE2ETest do
 
     assert {:ok, response} = Anubis.Client.list_tools(client)
     assert %{"greet" => _} = Map.new(response.result["tools"], &{&1["name"], &1})
+  end
+
+  @tag timeout: 15_000, client_name: __MODULE__.HeaderClient
+  test "mirrors x-mcp-header arguments into Mcp-Param headers once the tool is listed", %{client: client} do
+    assert :ok = Anubis.Client.await_ready(client, timeout: 10_000)
+    assert {:ok, _response} = Anubis.Client.list_tools(client)
+
+    assert {:ok, response} = Anubis.Client.call_tool(client, "route", %{"region" => "eu-wést"})
+    assert [%{"type" => "text", "text" => "Routed to eu-wést"}] = response.result["content"]
+  end
+
+  @tag timeout: 15_000, client_name: __MODULE__.UnlistedClient
+  test "a call to a tool the client hasn't listed sends no Mcp-Param header", %{client: client} do
+    assert :ok = Anubis.Client.await_ready(client, timeout: 10_000)
+
+    assert {:error, %Anubis.MCP.Error{data: %{original_reason: {:http_error, 400, body}}}} =
+             Anubis.Client.call_tool(client, "route", %{"region" => "us-west1"})
+
+    assert {:ok, %{"error" => %{"code" => -32_020}}} = JSON.decode(body)
   end
 end
